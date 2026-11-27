@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Consulta de cadastro CBA</title>
+<style>
+  :root { color-scheme: light dark; --borda: #8885; }
+  body { font: 16px/1.45 system-ui, sans-serif; max-width: 760px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 1.4rem; }
+  form { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+  label { display: grid; gap: 4px; font-size: .9rem; }
+  input, button { font: inherit; padding: 10px; border: 1px solid var(--borda); border-radius: 8px; }
+  button { grid-column: 1 / -1; background: #14285a; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  article { border: 1px solid var(--borda); border-radius: 10px; padding: 12px; margin-top: 12px; }
+  header { display: flex; gap: 12px; align-items: center; }
+  header img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; }
+  h2 { font-size: 1.05rem; margin: 0; }
+  small, footer { opacity: .75; }
+  .rolagem { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: .85rem; }
+  th, td { text-align: left; padding: 6px; border-top: 1px solid var(--borda); vertical-align: top; }
+  footer { margin-top: 32px; font-size: .8rem; }
+</style>
+
+<h1>Consulta de cadastro CBA</h1>
+<form>
+  <label>Nome (pode ser só o primeiro) <input name="nome" autocomplete="off"></label>
+  <label>CPF ou matrícula <input name="doc" inputmode="numeric" autocomplete="off"></label>
+  <label>Ano de filiação (opcional) <input name="ano" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="Todos"></label>
+  <button>Pesquisar</button>
+</form>
+<p id="status" role="status"></p>
+<div id="lista"></div>
+<footer>Dados lidos na hora da consulta pública da CBA (pilotos.cba.org.br). Não é um site oficial. Em caso importante, confirme com a CBA.</footer>
+
+<script>
+const API = 'https://pilotos.cba.org.br/api/geraConsultaPilotos';
+const $ = s => document.querySelector(s);
+const limpa = s => s.replace(/\s+/g, ' ').trim();
+const semAcento = s => s.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+const el = (tag, texto = '') => Object.assign(document.createElement(tag), { textContent: texto });
+
+async function consulta(texto, ano) {
+  const r = await fetch(API + '?' + new URLSearchParams({ flt_texto: texto, flt_federacao: '', flt_modalidade: '', flt_categoria: '', flt_ano: ano }),
+    { signal: AbortSignal.timeout(60000), referrerPolicy: 'no-referrer' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const doc = new DOMParser().parseFromString(await r.text(), 'text/html');
+  const categorias = {};
+  for (const o of doc.querySelectorAll('select[name=flt_categoria] option')) {
+    const [cod, ...nome] = o.textContent.split(' - ');
+    if (nome.length) categorias[limpa(cod)] = limpa(nome.join(' - '));
+  }
+  const linhas = [...doc.querySelectorAll('.resultados tbody tr')]
+    .map(tr => [...tr.cells]).filter(c => c.length === 8)
+    .map(c => ({
+      foto: c[0].querySelector('img')?.getAttribute('src') || '',
+      // a coluna do nome às vezes vem abreviada; o alt da foto tem o nome completo
+      nome: limpa(c[0].querySelector('img')?.alt || c[2].textContent),
+      matricula: limpa(c[1].textContent), apelido: limpa(c[3].textContent),
+      cat: limpa(c[4].textContent), fed: limpa(c[5].textContent),
+      ano: limpa(c[6].textContent), situacao: limpa(c[7].textContent),
+    }));
+  // "não tem cadastro" só quando a CBA diz isso; página mudada ou bloqueada vira erro
+  if (!linhas.length && !doc.body.textContent.includes('Nenhum resultado encontrado')) throw new Error('resposta inesperada');
+  return { linhas, categorias };
+}
+
+async function busca(nome, doc, ano) {
+  if (!doc) return consulta(nome, ano);
+  const d = doc.replace(/\D/g, '');
+  const formas = new Set([doc, d]);
+  if (d.length === 11) formas.add(d.replace(/(\d{3})(\d{3})(\d{3})(\d\d)/, '$1.$2.$3-$4'));
+  let res;
+  for (const f of formas) if ((res = await consulta(f, ano)).linhas.length) break;
+  return res;
+}
+
+function cartao(linhas, categorias) {
+  const p = linhas[0];
+  const nav = l => /naveg/i.test(categorias[l.cat] || '');
+  const papeis = [linhas.some(l => !nav(l)) && 'Piloto', linhas.some(nav) && 'Navegador'].filter(Boolean).join(' e ');
+  const art = el('article'), topo = el('header'), info = el('div');
+  if (p.foto.startsWith('https://pilotos.cba.org.br/') && !p.foto.includes('sem_foto'))
+    topo.append(Object.assign(el('img'), { src: p.foto, alt: '', loading: 'lazy' }));
+  info.append(el('h2', p.nome), el('small', `${papeis} · Matrícula ${p.matricula || '-'}${p.apelido ? ' · ' + p.apelido : ''}`));
+  topo.append(info);
+  const tab = el('table'), cab = tab.insertRow();
+  for (const t of ['Ano', 'Categoria', 'Federação', 'Situação']) cab.append(el('th', t));
+  for (const l of linhas.sort((a, b) => b.ano - a.ano)) {
+    const tr = tab.insertRow();
+    for (const v of [l.ano, categorias[l.cat] ? `${l.cat} (${categorias[l.cat]})` : l.cat, l.fed, l.situacao || '-']) tr.append(el('td', v));
+  }
+  const rol = el('div'); rol.className = 'rolagem'; rol.append(tab);
+  art.append(topo, rol);
+  return art;
+}
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const [nome, doc, ano] = ['nome', 'doc', 'ano'].map(k => f.get(k).trim());
+  const status = $('#status'), botao = $('button');
+  $('#lista').replaceChildren();
+  if (nome.length < 3 && doc.replace(/\D/g, '').length < 3) { status.textContent = 'Informe um nome (3 letras ou mais), CPF ou matrícula.'; return; }
+  botao.disabled = true; status.textContent = 'Consultando a CBA…';
+  try {
+    const { linhas, categorias } = await busca(nome, doc, ano);
+    const termos = semAcento(nome).split(/\s+/).filter(Boolean);
+    const filtradas = doc ? linhas.filter(l => termos.every(t => semAcento(l.nome + ' ' + l.apelido).includes(t))) : linhas;
+    const pessoas = Map.groupBy
+      ? Map.groupBy(filtradas, l => l.matricula + '|' + l.nome)
+      : filtradas.reduce((m, l) => m.set(l.matricula + '|' + l.nome, [...(m.get(l.matricula + '|' + l.nome) || []), l]), new Map());
+    if (!pessoas.size) {
+      status.textContent = linhas.length
+        ? 'O CPF/matrícula tem cadastro, mas o nome não confere. Apague o nome para ver o cadastro.'
+        : `Nenhum cadastro encontrado na consulta pública da CBA${ano ? ' para ' + ano : ''}.`;
+    } else {
+      status.textContent = pessoas.size === 1 ? '1 pessoa encontrada.' : `${pessoas.size} pessoas encontradas.`;
+      $('#lista').append(...[...pessoas.values()].sort((a, b) => a[0].nome.localeCompare(b[0].nome)).map(l => cartao(l, categorias)));
+    }
+  } catch (err) {
+    status.textContent = 'Não consegui consultar a CBA agora (isso NÃO significa que não há cadastro). Tente de novo.';
+    console.error(err);
+  } finally { botao.disabled = false; }
+};
+</script>
+</html>
