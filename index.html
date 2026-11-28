@@ -31,6 +31,11 @@
   <label>Ano de filiação (opcional) <input name="ano" inputmode="numeric" pattern="\d{4}" maxlength="4" placeholder="Todos"></label>
   <button>Pesquisar</button>
 </form>
+<h2>Consulta em lista</h2>
+<p><small>Envie um arquivo .csv ou .txt com uma pessoa por linha: nome, CPF ou matrícula (ou nome;CPF). No Excel, use "Salvar como CSV". O ano acima também vale aqui. Até 200 linhas. A resposta é baixada em uma planilha CSV.</small></p>
+<label>Arquivo <input type="file" id="arquivo" accept=".csv,.txt"></label>
+<p id="statusLote" role="status"></p>
+
 <p id="status" role="status"></p>
 <div id="lista"></div>
 <footer>Dados lidos na hora da consulta pública da CBA (pilotos.cba.org.br). Não é um site oficial. Em caso importante, confirme com a CBA.</footer>
@@ -77,10 +82,68 @@ async function busca(nome, doc, ano) {
   return res;
 }
 
+const nav = (l, categorias) => /naveg/i.test(categorias[l.cat] || '');
+const confere = (linhas, nome) => {
+  const termos = semAcento(nome).split(/\s+/).filter(Boolean);
+  return linhas.filter(l => termos.every(t => semAcento(l.nome + ' ' + l.apelido).includes(t)));
+};
+const curto = (nome, doc) => nome.length < 3 && doc.replace(/\D/g, '').length < 3;
+
+// cada linha: células separadas por ; , ou tab; a que tem letras é o nome, a só numérica é CPF/matrícula
+function leLista(texto) {
+  return texto.split(/\r?\n/).map(linha => {
+    const c = linha.split(/[;\t,]/).map(x => x.replace(/^["'\s]+|["'\s]+$/g, ''));
+    const nome = c.find(x => /\p{L}/u.test(x)) || '';
+    let doc = c.find(x => /^[\d.\-\/ ]{3,}$/.test(x)) || '';
+    if (/^\d{9,10}$/.test(doc)) doc = doc.padStart(11, '0'); // Excel corta zeros à esquerda do CPF
+    return { nome, doc };
+  }).filter(p => (p.nome || p.doc) && !(!p.doc && /^(nomes?|cpf|matr[ií]cula|piloto|navegador)$/i.test(p.nome)));
+}
+
+// aspas em tudo; apóstrofo impede o Excel de executar célula como fórmula
+const csv = tabela => '\ufeff' + tabela.map(l => l.map(v => '"' + String(v).replace(/^(?=[=+@]|-.)/, "'").replace(/"/g, '""') + '"').join(';')).join('\r\n');
+
+$('#arquivo').onchange = async e => {
+  const arq = e.target.files[0];
+  if (!arq) return;
+  const status = $('#statusLote'), ano = $('input[name=ano]').value.trim();
+  e.target.disabled = true;
+  try {
+    const bytes = await arq.arrayBuffer();
+    let texto;
+    try { texto = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch { texto = new TextDecoder('windows-1252').decode(bytes); }
+    const lista = leLista(texto);
+    if (!lista.length || lista.length > 200 || texto.startsWith('PK')) {
+      status.textContent = texto.startsWith('PK') ? 'Esse arquivo é do Excel. Salve como CSV e envie de novo.'
+        : lista.length ? `O arquivo tem ${lista.length} linhas; o limite é 200.` : 'Nenhum nome encontrado no arquivo.';
+      return;
+    }
+    const saida = [['Nome buscado', 'CPF/matrícula buscado', 'Resultado', 'Nome', 'Matrícula', 'Papel', 'Ano', 'Categoria', 'Federação', 'Situação']];
+    let erros = 0;
+    for (const [i, { nome, doc }] of lista.entries()) {
+      status.textContent = `Consultando ${i + 1} de ${lista.length}…`;
+      const sem = r => saida.push([nome, doc, r, '', '', '', '', '', '', '']);
+      if (curto(nome, doc)) { sem('Entrada curta demais'); continue; }
+      try {
+        const { linhas, categorias } = await busca(nome, doc, ano);
+        const achadas = doc ? confere(linhas, nome) : linhas;
+        if (!achadas.length) sem(linhas.length ? 'Nome não confere com o CPF/matrícula' : 'Não encontrado');
+        for (const l of achadas) saida.push([nome, doc, 'Encontrado', l.nome, l.matricula,
+          nav(l, categorias) ? 'Navegador' : 'Piloto', l.ano, categorias[l.cat] ? `${l.cat} (${categorias[l.cat]})` : l.cat, l.fed, l.situacao]);
+      } catch (err) { console.error(err); erros++; sem('ERRO na consulta (tente de novo)'); }
+    }
+    const a = Object.assign(el('a', 'Baixar de novo'), { download: 'resultado-cba.csv', href: URL.createObjectURL(new Blob([csv(saida)], { type: 'text/csv' })) });
+    status.replaceChildren(`Pronto: ${lista.length} consultas${erros ? `, ${erros} com erro` : ''}. `, a);
+    a.click();
+  } catch (err) {
+    console.error(err); status.textContent = 'Não consegui ler o arquivo.';
+  } finally { e.target.disabled = false; e.target.value = ''; }
+};
+
 function cartao(linhas, categorias) {
   const p = linhas[0];
-  const nav = l => /naveg/i.test(categorias[l.cat] || '');
-  const papeis = [linhas.some(l => !nav(l)) && 'Piloto', linhas.some(nav) && 'Navegador'].filter(Boolean).join(' e ');
+  const papeis = [linhas.some(l => !nav(l, categorias)) && 'Piloto', linhas.some(l => nav(l, categorias)) && 'Navegador'].filter(Boolean).join(' e ');
   const art = el('article'), topo = el('header'), info = el('div');
   if (p.foto.startsWith('https://pilotos.cba.org.br/') && !p.foto.includes('sem_foto'))
     topo.append(Object.assign(el('img'), { src: p.foto, alt: '', loading: 'lazy' }));
@@ -103,12 +166,11 @@ $('form').onsubmit = async e => {
   const [nome, doc, ano] = ['nome', 'doc', 'ano'].map(k => f.get(k).trim());
   const status = $('#status'), botao = $('button');
   $('#lista').replaceChildren();
-  if (nome.length < 3 && doc.replace(/\D/g, '').length < 3) { status.textContent = 'Informe um nome (3 letras ou mais), CPF ou matrícula.'; return; }
+  if (curto(nome, doc)) { status.textContent = 'Informe um nome (3 letras ou mais), CPF ou matrícula.'; return; }
   botao.disabled = true; status.textContent = 'Consultando a CBA…';
   try {
     const { linhas, categorias } = await busca(nome, doc, ano);
-    const termos = semAcento(nome).split(/\s+/).filter(Boolean);
-    const filtradas = doc ? linhas.filter(l => termos.every(t => semAcento(l.nome + ' ' + l.apelido).includes(t))) : linhas;
+    const filtradas = doc ? confere(linhas, nome) : linhas;
     const pessoas = Map.groupBy
       ? Map.groupBy(filtradas, l => l.matricula + '|' + l.nome)
       : filtradas.reduce((m, l) => m.set(l.matricula + '|' + l.nome, [...(m.get(l.matricula + '|' + l.nome) || []), l]), new Map());
